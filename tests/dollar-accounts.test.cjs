@@ -34,11 +34,12 @@ function application(data = fixture()) {
       due(month='2026-11'){return dueForCard(state.cards[0],month)},
       record(data,id){recordTransaction(data,byId(state.transactions,id)||{})},
       setView(value){view=value},setMonth(value){selectedMonth=value},
-      renderHome,renderDollarHome,renderTransactions,renderCards,dueItems,
+      renderHome,renderDollarHome,renderTransactions,renderCards,dueItems,wire,
       options(currency){return accountOptions('',false,true,currency)},
       rows(){return getTransactionRows()},snapshot(){return cloudSnapshot(state)},
+      filteredTable(){return txTable(getTransactionRows())},
       async delete(id){wire();await $('#view').onclick({target:{closest:()=>({dataset:{deleteTx:id}})}})},
-      toggleStatementCarryForward,openCardPayment,
+      toggleStatementCarryForward,openCardPayment,openStatement,pendingPayments,reportRows,renderReports,reportFilter,
       saveForm(data){handler(data)},
       async trySave(data,fail){
         globalThis.makeSubmission(data);
@@ -62,6 +63,88 @@ function payment(amount, overrides = {}) {
   return { kind: 'card_payment', currency: 'USD', accountId: 'usd-nacion', cardId: 'visa', statementMonth: '2026-11', date: '2026-11-04', amount, description: '', member: 'Yo', ...overrides };
 }
 const plain = value => JSON.parse(JSON.stringify(value));
+
+test('a manual statement discount keeps the original totals and only reduces pesos due', async () => {
+  const { app } = application({ ...fixture(), transactions: [], charges: [], statements: [] });
+  app.setMonth('2026-12');
+  app.openStatement('visa');
+  assert.match(app.modal.body, /Descuento de impuesto en pesos<input[^>]+name="taxDiscount" value=""/);
+  app.saveForm({ cardId: 'visa', month: '2026-12', amount: '1000000', usdAmount: '200', taxDiscount: '60', due: '2026-12-15' });
+  const due = app.due('2026-12');
+  assert.deepEqual([due.total, due.usdTotal, due.taxDiscount, due.paid, due.usdPaid, due.remaining, due.usdRemaining],
+    [1000000, 200, 60, 0, 0, 999940, 200]);
+  assert.equal(app.state.transactions.length, 0);
+  const tile = app.renderCards().split('class="card-stats')[1].replace(/\s/g, '');
+  assert.match(tile, /Resumen[^<]*<\/span><strong>\$1\.000\.000,00\+US\$200,00/);
+  assert.match(tile, /Descuentodeimpuesto<\/span><strong[^>]*>−\$60,00/);
+  assert.match(tile, /Pagado<\/span><strong>\$0,00/);
+  assert.match(tile, /Quedaporpagar<\/span><strong[^>]*>\$999\.940,00\+US\$200,00/);
+  assert.equal(app.dueItems()[0].amount, 999940);
+  assert.equal(app.pendingPayments('ARS', '2026-12')[0].amount, 999940);
+  assert.equal(app.pendingPayments('USD', '2026-12')[0].amount, 200);
+  app.openCardPayment('visa');
+  assert.match(app.modal.body, /name="amount" value="999940"/);
+  app.openCardPayment('visa', 'USD');
+  assert.match(app.modal.body, /name="amount" value="200"/);
+  assert.equal(JSON.parse(Object.values(app.snapshot().statements)[0]).taxDiscount, 60);
+  app.load(await app.backup());
+  assert.equal(app.due('2026-12').remaining, 999940);
+});
+
+test('editing and clearing a discount preserves real payments and other statements', () => {
+  const { app } = application();
+  const form = { cardId: 'visa', month: '2026-11', amount: '500', usdAmount: '50', due: '2026-11-15' };
+  assert.doesNotMatch(app.renderCards(), /Descuento de impuesto/);
+  app.openStatement('visa');
+  for (const taxDiscount of ['-1', '500.01']) {
+    assert.throws(() => app.saveForm({ ...form, taxDiscount }), /descuento de impuesto/);
+  }
+  assert.equal(app.due().remaining, 480);
+  app.saveForm({ ...form, taxDiscount: '22.35' });
+  app.record(payment(50));
+  assert.equal(app.due().remaining, 457.65);
+  assert.equal(app.due().paid, 20);
+  assert.equal(app.due().usdRemaining, 0);
+  assert.equal(app.due('2026-12').remaining, 700);
+  app.openStatement('visa');
+  assert.match(app.modal.body, /name="taxDiscount" value="22.35"/);
+  app.saveForm({ ...form, taxDiscount: '10' });
+  assert.equal(app.due().remaining, 470);
+  app.saveForm({ ...form, taxDiscount: '' });
+  assert.equal(app.due().remaining, 480);
+  assert.doesNotMatch(app.renderCards(), /Descuento de impuesto/);
+  assert.equal(app.state.transactions.length, 3);
+});
+
+test('reports and carry forward use the discounted amount once, independently of dollars', async () => {
+  const data = fixture();
+  data.statements = [{ ...data.statements[0], taxDiscount: 60 }];
+  const { app } = application(data);
+  app.reportFilter.cardMode = 'grouped';
+  const reports = app.renderReports().replace(/\s/g, '');
+  assert.match(reports, /Resumende[^<]*<\/span><strong>\$500,00/);
+  assert.match(reports, /Descuentodeimpuesto−\$60,00/);
+  assert.match(reports, /Pendiente\$420,00/);
+  assert.equal(app.reportRows('2026-11', 'ARS', 'grouped')[0].amount, 440);
+  assert.equal(app.reportRows('2026-11', 'USD', 'grouped')[0].amount, 50);
+  await app.toggleStatementCarryForward('november');
+  assert.equal(app.due().carriedAmount, 420);
+  assert.equal(app.due().carriedUsdAmount, 50);
+  assert.equal(app.reportRows('2026-11', 'ARS', 'grouped')[0].amount, 20);
+  assert.equal(app.pendingPayments('ARS', '2026-11').length, 0);
+  assert.equal(app.pendingPayments('ARS', '2026-12')[0].amount, 450);
+  assert.equal(app.pendingPayments('USD', '2026-12')[0].amount, 55);
+});
+
+test('a fully discounted peso total does not fall back to estimated purchases', () => {
+  const data = fixture();
+  data.statements[1].taxDiscount = 700;
+  const { app } = application(data);
+  assert.equal(app.pendingPayments('ARS', '2026-12').length, 0);
+  assert.equal(app.pendingPayments('USD', '2026-12')[0].amount, 10);
+  assert.equal(app.reportRows('2026-12', 'ARS', 'split').length, 0);
+  assert.equal(app.due('2026-12').remaining, 0);
+});
 
 test('three separate dollar accounts preserve legacy dollar balances once and leave peso balances unchanged', async () => {
   const { app } = application();
@@ -145,6 +228,32 @@ test('dollar transfers preserve the combined balance and edits replace both link
   assert.equal(app.due().usdRemaining, 50);
 });
 
+test('received transfers display and can be searched by their own bank of origin', () => {
+  const { app, nodes } = application();
+  for (const [currency, view, accountId, toAccountId] of [
+    ['ARS', 'movimientos', 'nacion', 'icbc'],
+    ['USD', 'movimientos-usd', 'usd-nacion', 'usd-icbc']
+  ]) {
+    app.record(payment(20, { kind: 'transfer_out', currency, accountId, toAccountId }));
+    const received = app.state.transactions.at(-1);
+    const origin = app.state.accounts.find(account => account.id === accountId);
+    const originLabel = `Transferencia recibida · Desde <span class="transfer-target" style="color:${origin.color}">${origin.name}</span>`;
+    app.setView(view);
+    assert.doesNotMatch(app.renderTransactions(), /Transferencia recibida/);
+    nodes.set('#filter-account', { value: toAccountId });
+    nodes.set('#filter-search', { value: 'desde banco nación' });
+    assert.equal(app.rows()[0]?.id, received.id);
+    assert.ok(app.filteredTable().includes(originLabel));
+
+    delete received.toAccountId;
+    assert.ok(app.filteredTable().includes(originLabel));
+    delete received.linkedId;
+    nodes.delete('#filter-search');
+    assert.match(app.filteredTable(), /Transferencia recibida<\/td>/);
+    nodes.delete('#filter-account');
+  }
+});
+
 test('invalid currency combinations fail before modifying transactions or balances', () => {
   const { app } = application(), before = JSON.stringify(app.state);
   for (const invalid of [
@@ -194,6 +303,57 @@ test('dollar summary, histories and account filters stay separate from pesos', (
   assert.equal(app.rows().length, 1);
   assert.doesNotMatch(app.options('USD'), /value="nacion"/);
   assert.doesNotMatch(app.options('ARS'), /value="usd-nacion"/);
+});
+
+test('transaction totals follow the visible month, currency and combined filters', async () => {
+  const data = fixture();
+  data.transactions.push(
+    { id: 'a', kind: 'expense', date: '2026-11-03', accountId: 'nacion', description: 'Luz', amount: 10.25 },
+    { id: 'b', kind: 'expense', date: '2026-11-04', accountId: 'nacion', description: 'Gas', amount: 15 },
+    { id: 'c', kind: 'expense', date: '2026-11-05', accountId: 'icbc', description: 'Luz', amount: 25 },
+    { id: 'd', kind: 'expense', date: '2026-12-01', accountId: 'nacion', description: 'Luz', amount: 50 }
+  );
+  const { app, nodes } = application(data);
+  app.record(payment(8.75));
+  app.setView('movimientos');
+  const expected = (label, amount, currency = 'ARS') =>
+    `<span>${label}</span><strong>${new Intl.NumberFormat('es-AR', { style: 'currency', currency }).format(amount)}</strong>`;
+  assert.ok(app.renderTransactions().includes(expected('Total del mes', 170.25)));
+
+  for (const id of ['filter-account', 'filter-kind', 'filter-search', 'tx-results', 'tx-total']) {
+    nodes.set('#' + id, { value: '' });
+  }
+  app.wire();
+  const account = nodes.get('#filter-account'), kind = nodes.get('#filter-kind'), search = nodes.get('#filter-search');
+  const total = nodes.get('#tx-total'), results = nodes.get('#tx-results');
+  account.value = 'nacion';
+  account.onchange();
+  assert.equal(total.innerHTML, expected('Total filtrado', 145.25));
+  kind.value = 'expense';
+  kind.onchange();
+  assert.equal(total.innerHTML, expected('Total filtrado', 25.25));
+  search.value = '  LUZ ';
+  search.oninput();
+  assert.equal(total.innerHTML, expected('Total filtrado', 10.25));
+  assert.match(results.innerHTML, />Luz</);
+  assert.doesNotMatch(results.innerHTML, />Gas</);
+  await nodes.get('#view').onclick({ target: { closest: () => ({ dataset: { sortTx: 'amount' } }) } });
+  assert.equal(total.innerHTML, expected('Total filtrado', 10.25));
+
+  search.value = 'sin coincidencias';
+  search.oninput();
+  assert.equal(total.innerHTML, expected('Total filtrado', 0));
+  assert.match(results.innerHTML, /Sin movimientos/);
+  account.value = kind.value = '';
+  search.value = '   ';
+  search.oninput();
+  assert.equal(total.innerHTML, expected('Total del mes', 170.25));
+
+  app.setView('movimientos-usd');
+  assert.ok(app.renderTransactions().includes(expected('Total del mes', 8.75, 'USD')));
+  kind.value = 'card_payment';
+  kind.onchange();
+  assert.equal(total.innerHTML, expected('Total filtrado', 8.75, 'USD'));
 });
 
 test('card payment form preselects the dollar bank, pending amount and statement month', () => {

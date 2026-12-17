@@ -25,12 +25,12 @@ function fixture() {
   };
 }
 
-function application(data = fixture()) {
+function application(data = fixture(), Clock = Date) {
   const nodes = new Map();
   for (const id of ['lock', 'month', 'add-main', 'nav', 'connection-status', 'view']) nodes.set(`#${id}`, {});
   const alerts = [], saved = [];
   const context = vm.createContext({
-    TextEncoder, TextDecoder, URLSearchParams, crypto: webcrypto, btoa, atob,
+    TextEncoder, TextDecoder, URLSearchParams, crypto: webcrypto, btoa, atob, Date: Clock,
     location: { hostname: 'localhost', search: '?local=1' }, navigator: {},
     document: { querySelector: selector => nodes.get(selector) || null, addEventListener() {} },
     alert: message => alerts.push(message)
@@ -110,6 +110,48 @@ test('carried summaries are neither pending nor paid and stay out of dashboard r
   assert.doesNotMatch(app.renderDues(), /Resumen septiembre/);
   app.setFilter('carried');
   assert.match(app.renderDues(), /Resumen septiembre/);
+});
+
+test('due totals follow the displayed month and status in each currency', () => {
+  class Clock extends Date {
+    constructor(...args) {
+      super(...(args.length ? args : [2026, 8, 12, 12]));
+    }
+  }
+  const data = fixture();
+  data.cards.push({ id: 'master', name: 'Master' }, { id: 'amex', name: 'Amex' });
+  data.bills.push(
+    { id: 'paid-bill', name: 'Agua', due: '2026-09-08', amount: 75, paid: true },
+    { id: 'overdue-bill', name: 'Gas', due: '2026-09-10', amount: 70, paid: false }
+  );
+  data.loans.push({ id: 'loan', name: 'Préstamo', due: '2026-09-18', installment: 30 });
+  data.statements.push(
+    { id: 'paid', cardId: 'master', month: '2026-09', due: '2026-09-09', amount: 200, usdAmount: 15 },
+    { id: 'carried', cardId: 'amex', month: '2026-09', due: '2026-09-11', amount: 1000, usdAmount: 40, carriedForward: true }
+  );
+  const payment = data.transactions[0];
+  data.transactions.push(
+    { ...payment, id: 'master-ars', cardId: 'master', amount: 200 },
+    { ...payment, id: 'master-usd', cardId: 'master', amount: 15, currency: 'USD' },
+    { ...payment, id: 'amex-ars', cardId: 'amex', amount: 50 }
+  );
+  const { app } = application(data, Clock);
+  const currency = (amount, currency) => new Intl.NumberFormat('es-AR', { style: 'currency', currency }).format(amount);
+  function expectTotal(label, ars, usd) {
+    const amount = usd ? `${currency(ars, 'ARS')} + ${currency(usd, 'USD')}` : currency(ars, 'ARS');
+    assert.ok(app.renderDues().includes(`<span>${label}</span><strong>${amount}</strong>`));
+  }
+
+  expectTotal('Total del mes', 1875, 75);
+  assert.match(app.renderDues(), /Saldo por pagar/);
+  for (const [status, ars, usd] of [['pending', 430, 20], ['overdue', 70, 0], ['paid', 275, 15], ['carried', 950, 40]]) {
+    app.setFilter(status);
+    expectTotal('Total filtrado', ars, usd);
+  }
+  app.setMonth('2026-10');
+  expectTotal('Total filtrado', 0, 0);
+  app.setFilter('');
+  expectTotal('Total del mes', 700, 30);
 });
 
 test('undo restores the unpaid pesos and dollars while keeping the actual partial payment', async () => {

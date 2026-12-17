@@ -12,14 +12,16 @@ const source = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8')
 const plain = value => JSON.parse(JSON.stringify(value));
 
 function application(data = fixture()) {
+  const alerts = [];
   const nodes = new Map(['lock', 'month', 'add-main', 'nav', 'connection-status', 'view'].map(id => ['#' + id, {}]));
   const context = vm.createContext({
     TextEncoder, TextDecoder, URLSearchParams, crypto: webcrypto, btoa, atob,
-    location: { hostname: 'localhost', search: '?local=1' }, navigator: {},
+    location: { hostname: 'localhost', search: '?local=1' }, navigator: {}, alert: message => alerts.push(message),
+    FormData: class { constructor(form) { return Object.entries(form.data); } },
     document: { querySelector: selector => nodes.get(selector) || null, addEventListener() {} }
   });
   vm.runInContext(source + `
-    render=()=>{};toast=()=>{};save=async()=>{};
+    render=()=>{};toast=()=>{};close=()=>{};save=async()=>{};
     globalThis.app={
       load(data,month='2026-11'){state=normalizeState(data);selectedMonth=month},
       get state(){return state},setMonth(m){selectedMonth=m},
@@ -29,6 +31,12 @@ function application(data = fixture()) {
       setSave(fn){save=fn},snapshot(){return cloudSnapshot(state)},
       balance(){return accountBalanceThrough(state.accounts[0])},
       record(data,id){return recordTransaction(data,byId(state.transactions,id)||{})},
+      recordCharge(data,id){return recordTransaction(data,serviceCardPaymentSeed(byId(state.charges,id)))},
+      cardView:renderCards,
+      async tryRecord(data,fail){
+        globalThis.setSubmission(data);save=async()=>{if(fail)throw Error('Error de conexión de prueba')};
+        submit(d=>recordTransaction(d));await $('#edit-form').onsubmit({preventDefault(){},target:$('#edit-form'),submitter:{disabled:false}});
+      },
       async shift(months){wire();await $('#view').onclick({target:{closest:()=>({dataset:{payeeShift:String(months)}})}})},
       get month(){return selectedMonth},
       cloud(value){cloud=value;currentUser={uid:'test-user'};storageMode='cloud';cloudMirror=cloudSnapshot(state);save=saveCloudState},
@@ -36,12 +44,24 @@ function application(data = fixture()) {
       async backup(){const s=crypto.getRandomValues(new Uint8Array(16)),k=await derive('test-only-password',s);return (await unlocked(await encrypted(state,k,s),'test-only-password')).data}
     };
   `, context);
+  context.setSubmission = data => nodes.set('#edit-form', { data });
   context.app.load(data);
+  context.app.alerts = alerts;
   return context.app;
 }
 
 function expense(overrides = {}) {
   return { kind: 'expense', currency: 'ARS', accountId: 'bank', payeeId: 'gas', expenseCategoryId: 'services', date: '2026-11-05', amount: 10, description: 'Gas', member: 'Yo', ...overrides };
+}
+
+function creditFixture() {
+  const data = fixture();
+  data.cards = [{ id: 'visa', name: 'Visa Nación', accountId: 'bank' }, { id: 'old-card', name: 'Tarjeta dada de baja', accountId: 'bank', active: false }];
+  return data;
+}
+
+function creditPayment(overrides = {}) {
+  return expense({ accountId: '', payeeId: 'edenor', description: 'Edenor', paymentMethod: 'credit_card', cardId: 'visa', statementMonth: '2026-12', serviceMonth: '2026-11', amount: 100, ...overrides });
 }
 
 test('every saved place appears every month, including those with no invoice or due date', () => {
@@ -183,4 +203,106 @@ test('monthly flags synchronize and reload through their own cloud collection wi
   assert.equal(app.status('gas', '2026-11').paid, true);
   assert.equal(app.status('gas', '2026-12').paid, false);
   assert.deepEqual(plain(app.state.transactions), initial.transactions);
+});
+
+test('paying a service with a credit card requires no account, marks that service month paid and adds one card consumption', async () => {
+  const app = application(creditFixture()), balance = app.balance(), transactions = JSON.stringify(app.state.transactions);
+  app.record(creditPayment());
+  assert.equal(app.balance(), balance);
+  assert.equal(JSON.stringify(app.state.transactions), transactions);
+  assert.equal(app.state.charges.length, 1);
+  const charge = app.state.charges[0];
+  assert.equal(charge.amount, 100);
+  assert.equal(charge.usdAmount, 0);
+  assert.equal(charge.cardId, 'visa');
+  assert.equal(charge.month, '2026-12');
+  assert.equal(charge.serviceMonth, '2026-11');
+  assert.equal(charge.accountId, undefined);
+  assert.equal(app.status('edenor', '2026-11').paid, true);
+  assert.equal(app.status('edenor', '2026-12').paid, false);
+  assert.match(app.status('edenor').detail, /tarjeta de crédito/);
+  assert.match(app.cardView(), /100,00/);
+  assert.equal(JSON.parse(app.snapshot().charges[charge.id]).servicePayment, true);
+  app.load(await app.backup());
+  assert.equal(app.state.charges.length, 1);
+  assert.equal(app.status('edenor').paid, true);
+  assert.equal(app.balance(), balance);
+});
+
+test('planned future purchases do not confirm a service payment and a real partial credit payment stays incomplete', () => {
+  const app = application(creditFixture());
+  app.state.charges.push({ id: 'planned', cardId: 'visa', month: '2026-12', date: '2026-11-05', payeeId: 'edenor', amount: 500, usdAmount: 0, description: 'Edenor planeado' });
+  assert.equal(app.status('edenor').paid, false);
+  app.state.bills.push({ id: 'electricity', name: 'Edenor', payeeId: 'edenor', serviceMonth: '2026-11', amount: 100, due: '2026-11-15', paid: false });
+  app.record(creditPayment({ amount: 40 }));
+  assert.equal(app.status('edenor').paid, false);
+  app.record(creditPayment({ amount: 60 }));
+  assert.equal(app.status('edenor').paid, true);
+  assert.equal(app.status('edenor').expenses.ARS, 100);
+});
+
+test('editing a service credit charge updates its month and amount without duplicating it or touching account balances', () => {
+  const app = application(creditFixture()), balance = app.balance();
+  app.record(creditPayment());
+  const id = app.state.charges[0].id;
+  app.recordCharge(creditPayment({ amount: 20, serviceMonth: '2026-09', statementMonth: '2027-01' }), id);
+  assert.equal(app.state.charges.length, 1);
+  assert.equal(app.state.charges[0].id, id);
+  assert.equal(app.state.charges[0].amount, 20);
+  assert.equal(app.state.charges[0].month, '2027-01');
+  assert.equal(app.status('edenor', '2026-11').paid, false);
+  assert.equal(app.status('edenor', '2026-09').paid, true);
+  assert.equal(app.balance(), balance);
+  app.state.charges = [];
+  assert.equal(app.status('edenor', '2026-09').paid, false);
+});
+
+test('changing an account expense to credit and back moves the record without counting the payment twice', () => {
+  const app = application(creditFixture()), balance = app.balance();
+  app.record(creditPayment({ payeeId: 'internet', description: 'Internet', amount: 50 }), 'november');
+  assert.equal(app.balance(), balance + 50);
+  assert.equal(app.state.transactions.length, 1);
+  assert.equal(app.state.charges.length, 1);
+  assert.equal(app.status('internet').paid, true);
+  const id = app.state.charges[0].id;
+  app.recordCharge(expense({ payeeId: 'internet', description: 'Internet', amount: 50, paymentMethod: 'account', serviceMonth: '2026-11' }), id);
+  assert.equal(app.balance(), balance);
+  assert.equal(app.state.transactions.length, 2);
+  assert.equal(app.state.charges.length, 0);
+  assert.equal(app.status('internet').paid, true);
+});
+
+test('credit validation failures preserve records and other payment methods still require a funding account', () => {
+  const app = application(creditFixture()), before = JSON.stringify(app.state);
+  for (const payment of [
+    creditPayment({ cardId: '' }), creditPayment({ cardId: 'old-card' }),
+    creditPayment({ statementMonth: '' }), creditPayment({ currency: 'EUR' }),
+    creditPayment({ amount: 0 }), creditPayment({ paymentMethod: 'account' }),
+    creditPayment({ kind: 'card_payment', statementMonth: '2026-11' })
+  ]) {
+    assert.throws(() => app.record(payment));
+    assert.equal(JSON.stringify(app.state), before);
+  }
+});
+
+test('a failed cloud save rolls back the credit consumption and paid flag before a retry', async () => {
+  const app = application(creditFixture()), before = JSON.stringify(app.state);
+  await app.tryRecord(creditPayment(), true);
+  assert.match(app.alerts[0], /conexión/);
+  assert.equal(JSON.stringify(app.state), before);
+  assert.equal(app.status('edenor').paid, false);
+  await app.tryRecord(creditPayment(), false);
+  assert.equal(app.state.charges.length, 1);
+  assert.equal(app.status('edenor').paid, true);
+  assert.equal(app.state.transactions.length, 2);
+});
+
+test('a service paid in USD with credit is kept in the dollar amount of the card consumption', () => {
+  const app = application(creditFixture()), balance = app.balance();
+  app.record(creditPayment({ currency: 'USD', amount: 12.34 }));
+  assert.equal(app.state.charges[0].amount, 0);
+  assert.equal(app.state.charges[0].usdAmount, 12.34);
+  assert.equal(app.status('edenor').expenses.ARS, 0);
+  assert.equal(app.status('edenor').expenses.USD, 12.34);
+  assert.equal(app.balance(), balance);
 });

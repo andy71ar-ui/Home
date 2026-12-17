@@ -45,16 +45,17 @@ function application(data = fixture()) {
       table(){return txTable(state.transactions)},
       balances(){return state.accounts.filter(a=>accountCurrency(a)==='ARS').map(a=>accountBalanceThrough(a))},
       snapshot(){return cloudSnapshot(state)},
-      edit(id){
-        const seed=byId(state.transactions,id);
-        form={elements:{kind:{value:seed.kind},description:{value:seed.description},
-          accountId:{closest:()=>({firstChild:{textContent:''}})}},
+      edit(id){this.open(byId(state.transactions,id))},
+      open(seed){
+        form={elements:{kind:{value:seed.kind},description:{value:seed.description||''},
+          accountId:{value:seed.accountId||'',closest:()=>({firstChild:{textContent:''}})}},
           querySelector:()=>({innerHTML:''})};
         globalThis.setForm(form);openTransaction(seed)
       },
+      accountOptions(){return form.elements.accountId.innerHTML},
       changeKind(kind){form.elements.kind.value=kind;form.elements.kind.onchange();return form.elements.description.value},
       setDescription(value){form.elements.description.value=value},
-      saveForm(data){formHandler({...data,description:form.elements.description.value})},
+      saveForm(data){return formHandler({...data,description:form.elements.description.value})},
       setCloud(value,user){cloud=value;currentUser=user;storageMode='cloud'},
       loadCloudState,openCloudSpace
     };
@@ -113,6 +114,34 @@ test('switching types repeatedly updates automatic descriptions and retains cust
   app.setDescription('Rendimiento diario de Mercado Pago');
   assert.equal(app.changeKind('expense'), 'Rendimiento diario de Mercado Pago');
   assert.equal(app.changeKind('income'), 'Rendimiento diario de Mercado Pago');
+});
+
+test('peso income offers a missing cash account and creates it only with the saved movement', () => {
+  const app = application(), before = JSON.stringify(app.state);
+  const income = { kind: 'income', date: '2026-11-06', amount: 250, member: 'Yo', expenseCategoryId: 'yield' };
+  app.open(income);
+  const cashId = app.accountOptions().match(/<option value="([^"]+)"[^>]*>Efectivo<\/option>/)?.[1];
+  assert.ok(cashId);
+  assert.equal(JSON.stringify(app.state), before);
+  app.changeKind('expense');
+  assert.doesNotMatch(app.accountOptions(), /Efectivo/);
+  app.changeKind('income');
+
+  const undo = app.saveForm({ ...income, accountId: cashId });
+  assert.equal(app.state.accounts.find(a => a.id === cashId)?.type, 'cash');
+  assert.equal(app.state.transactions.at(-1).accountId, cashId);
+  assert.deepEqual(Array.from(app.balances()), [1010, 2011, 250]);
+  undo();
+  assert.equal(JSON.stringify(app.state), before);
+
+  app.saveForm({ ...income, accountId: cashId });
+  app.open(income);
+  assert.match(app.accountOptions(), /Efectivo · saldo/);
+  app.saveForm({ ...income, accountId: cashId });
+  assert.equal(app.state.accounts.filter(a => a.type === 'cash').length, 1);
+  assert.deepEqual(Array.from(app.balances()), [1010, 2011, 500]);
+  app.open({ ...income, currency: 'USD' });
+  assert.doesNotMatch(app.accountOptions(), /Efectivo/);
 });
 
 test('opening cloud data persists repaired details instead of treating normalized data as already saved', async () => {
